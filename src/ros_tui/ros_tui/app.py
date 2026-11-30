@@ -18,9 +18,13 @@ from textual.widgets import (
 from ros_tui.ros_handler import ROS2Handler
 from ros_tui.parameter_tui import ParametersTab
 from ros_tui.service_tui import ServicesTab
+from ros_tui.action_tui import ActionsTab
 
 class RosTuiApp(App[None]):
     TITLE = "ROS2 TUI"
+
+    # spin_once handles a single callback, so drain several per tick to keep up with action feedback.
+    ROS_SPIN_BATCH = 20
 
     ENABLE_COMMAND_PALETTE = False
 
@@ -94,6 +98,7 @@ class RosTuiApp(App[None]):
                     yield Button("Parameters", id="parameters")
                     yield Button("Services", id="services")
                     yield Button("Topics", id="topics")
+                    yield Button("Actions", id="actions")
         
 
     def on_mount(self) -> None:
@@ -108,6 +113,8 @@ class RosTuiApp(App[None]):
             await self.show_tab("parameters-tab", ParametersTab)
         if event.button.id == "services":
             await self.show_tab("services-tab", ServicesTab)
+        elif event.button.id == "actions":
+            await self.show_tab("actions-tab", ActionsTab)
         elif event.button.id.endswith("-tab-close"):
             tab_name = event.button.id[:-len("-close")]
             tab_content = self.query_one("#views", TabbedContent)
@@ -121,7 +128,9 @@ class RosTuiApp(App[None]):
             await tab_content.add_pane(tab_class(self.ros_handler))
 
     def _spin_ros(self) -> None:
-        if rclpy.ok():
+        for _ in range(self.ROS_SPIN_BATCH):
+            if not rclpy.ok():
+                return
             self.ros_executor.spin_once(timeout_sec=0.0)
 
 

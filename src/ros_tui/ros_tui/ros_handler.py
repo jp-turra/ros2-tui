@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0
 # Copyright (c) 2026, João Turra
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+import yaml
+from action_msgs.msg import GoalStatus
 from rcl_interfaces.msg import Parameter, ParameterDescriptor, ParameterType, ParameterValue
 from rcl_interfaces.srv import (
     DescribeParameters,
@@ -12,9 +15,14 @@ from rcl_interfaces.srv import (
     ListParameters,
     SetParameters,
 )
+from rclpy.action import ActionClient
+from rclpy.action.graph import get_action_names_and_types
 from rclpy.executors import Executor
 from rclpy.node import Node
 from rclpy.client import Client as ServiceClient
+from rclpy.task import Future
+from rosidl_runtime_py import message_to_yaml, set_message_fields
+from rosidl_runtime_py.utilities import get_action
 
 
 class CallStatus(Enum):
@@ -70,6 +78,106 @@ class NodeInfo:
     parameters: dict[str, ParameterInfo] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class ActionInfo:
+    name: str
+    type: str
+
+
+class ActionEventKind(Enum):
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    FEEDBACK = "feedback"
+    CANCEL_REJECTED = "cancel_rejected"
+    RESULT = "result"
+    ERROR = "error"
+
+
+@dataclass(slots=True)
+class ActionEvent:
+    kind: ActionEventKind
+    text: str = ""
+    status: str = ""
+
+
+_GOAL_STATUS_NAMES = {
+    GoalStatus.STATUS_SUCCEEDED: "succeeded",
+    GoalStatus.STATUS_CANCELED: "canceled",
+    GoalStatus.STATUS_ABORTED: "aborted",
+}
+
+
+class ActionGoal:
+    """A goal sent to an action server.
+
+    Progress is reported to ``on_event`` from executor callbacks, so events arrive
+    while the app's timer spins the executor, never during ``send_action_goal``.
+    """
+
+    def __init__(self, on_event: Callable[[ActionEvent], None]) -> None:
+        self._on_event = on_event
+        self._goal_handle: Any = None
+        self._cancel_requested = False
+        self.done = False
+
+    def cancel(self) -> None:
+        if self.done:
+            return
+        if self._goal_handle is None:
+            # Not accepted yet; cancel as soon as the server accepts it.
+            self._cancel_requested = True
+            return
+        self._goal_handle.cancel_goal_async().add_done_callback(self._on_cancel_response)
+
+    def _on_goal_response(self, future: Future) -> None:
+        if future.exception() is not None:
+            self._finish(ActionEvent(ActionEventKind.ERROR, f"goal request failed: {future.exception()}"))
+            return
+
+        goal_handle = future.result()
+        if not goal_handle.accepted:
+            self._finish(ActionEvent(ActionEventKind.REJECTED, "goal rejected by the server"))
+            return
+
+        self._goal_handle = goal_handle
+        self._on_event(ActionEvent(ActionEventKind.ACCEPTED))
+        goal_handle.get_result_async().add_done_callback(self._on_result)
+        if self._cancel_requested:
+            self.cancel()
+
+    def _on_feedback(self, feedback_message: Any) -> None:
+        if not self.done:
+            self._on_event(
+                ActionEvent(ActionEventKind.FEEDBACK, message_to_yaml(feedback_message.feedback))
+            )
+
+    def _on_cancel_response(self, future: Future) -> None:
+        if self.done or future.exception() is not None:
+            return
+        if not future.result().goals_canceling:
+            self._on_event(
+                ActionEvent(ActionEventKind.CANCEL_REJECTED, "the server refused to cancel the goal")
+            )
+
+    def _on_result(self, future: Future) -> None:
+        if future.exception() is not None:
+            self._finish(ActionEvent(ActionEventKind.ERROR, f"result request failed: {future.exception()}"))
+            return
+
+        response = future.result()
+        self._finish(
+            ActionEvent(
+                ActionEventKind.RESULT,
+                message_to_yaml(response.result),
+                _GOAL_STATUS_NAMES.get(response.status, "unknown"),
+            )
+        )
+
+    def _finish(self, event: ActionEvent) -> None:
+        self.done = True
+        self._on_event(event)
+
+
 class ROS2Handler:
     """Small wrapper around ROS2 graph and parameter APIs."""
 
@@ -94,6 +202,7 @@ class ROS2Handler:
         self._get_parameters_clients: dict[str, ServiceClient] = {}
         self._set_parameters_clients: dict[str, ServiceClient] = {}
         self._describe_parameters_clients: dict[str, ServiceClient] = {}
+        self._action_clients: dict[tuple[str, str], ActionClient] = {}
 
         self._service_clients: dict[str, ServiceInfo] = {}
 
@@ -240,6 +349,66 @@ class ROS2Handler:
 
     def get_servives(self):
         return self._service_clients
+
+    def list_actions(self) -> list[ActionInfo]:
+        return [
+            ActionInfo(name=name, type=types[0] if types else "")
+            for name, types in get_action_names_and_types(self.node)
+        ]
+
+    def goal_template(self, type_name: str) -> str:
+        """Return the YAML for a default goal, with every field present."""
+        return message_to_yaml(self._load_action(type_name).Goal())
+
+    def build_goal(self, type_name: str, text: str) -> Any:
+        """Build a goal message from YAML, raising ValueError if it doesn't fit the type."""
+        action_type = self._load_action(type_name)
+        try:
+            data = yaml.safe_load(text) if text.strip() else {}
+        except yaml.YAMLError as exc:
+            raise ValueError(f"invalid YAML: {exc}") from None
+
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError("the goal must be a YAML mapping of field names to values")
+
+        goal = action_type.Goal()
+        try:
+            set_message_fields(goal, data)
+        except (AttributeError, AssertionError, TypeError, ValueError) as exc:
+            raise ValueError(f"invalid goal: {exc}") from None
+        return goal
+
+    def send_action_goal(
+        self,
+        action_name: str,
+        type_name: str,
+        goal: Any,
+        on_event: Callable[[ActionEvent], None],
+        server_timeout_sec: float = 1.0,
+    ) -> tuple[ActionGoal | None, str]:
+        """Send a goal without waiting for it; returns the goal or an error message."""
+        key = (action_name, type_name)
+        client = self._action_clients.get(key)
+        if client is None:
+            client = ActionClient(self.node, self._load_action(type_name), action_name)
+            self._action_clients[key] = client
+
+        if not client.wait_for_server(timeout_sec=server_timeout_sec):
+            return None, f"action server '{action_name}' is unavailable"
+
+        action_goal = ActionGoal(on_event)
+        future = client.send_goal_async(goal, feedback_callback=action_goal._on_feedback)
+        future.add_done_callback(action_goal._on_goal_response)
+        return action_goal, ""
+
+    @staticmethod
+    def _load_action(type_name: str) -> Any:
+        try:
+            return get_action(type_name)
+        except (ValueError, ImportError, AttributeError):
+            raise ValueError(f"unknown action type '{type_name}'") from None
 
     def _get_or_create_client(
         self,

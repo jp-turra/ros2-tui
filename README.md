@@ -2,7 +2,7 @@
 
 A terminal user interface for inspecting a ROS 2 graph using Python, `rclpy`, and [Textual](https://textual.textualize.io/).
 
-This project is still in its early stages. At the moment, the only implemented feature is the **Parameters** tab. The application lists all visible ROS 2 nodes, allows selecting a node, and displays its available parameters using an appropriate editor for each basic parameter type.
+This project is still in its early stages. At the moment, the implemented features are the **Parameters** and **Actions** tabs.
 
 ## Current Features
 
@@ -16,7 +16,8 @@ This project is still in its early stages. At the moment, the only implemented f
   - `/<node>/set_parameters`
 - Displays boolean parameters as checkboxes.
 - Displays `integer`, `double`, and `string` parameters as text input fields.
-- Displays array parameters as text areas with comma-separated values.
+- Displays array parameters as text fields with comma-separated values or a list literal.
+- Lists available actions and their types, sends goals written in YAML, streams feedback, shows the result, and can cancel a running goal.
 - Switches between the `nord` and `gruvbox` themes using the `t` key.
 
 The **Services** and **Topics** buttons are already present on the main screen, but their corresponding views have not yet been implemented.
@@ -85,10 +86,6 @@ The original README described a JSON format intended to represent node parameter
   - display topic types along with publishers and subscribers;
   - inspect recently received messages;
   - manually publish messages to selected topics.
-- Implement a **Actions** sender view:
-  - list available actions;
-  - display each action type;
-  - allow users to compose and send action requests.
 - Improve installation documentation for different ROS 2 distributions.
 - Add unit tests for `ROS2Handler` using mocked ROS clients.
 - Complete the remaining metadata in `package.xml` and `setup.py`, including the project description, license, and maintainer information.
